@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""
+mem-embed — Ollama Embedding 驱动的记忆管理工具
+
+配合 Hermes Agent 使用，提供基于本地 ollama embedding 的语义记忆检索。
+
+用法:
+  mem-embed add <text>         — 存一条记忆
+  mem-embed search <query>     — 语义搜索记忆
+  mem-embed list               — 列出所有记忆
+  mem-embed del <id>           — 删除记忆
+  mem-embed reindex            — 对所有记忆重新生成 embedding
+
+环境变量:
+  MEM_EMBED_MODEL   — ollama 模型名（默认: bge-m3）
+  MEM_EMBED_DB      — 数据库路径（默认: ~/.hermes/memory/mem_embed.db）
+  OLLAMA_HOST       — ollama 服务地址（默认: http://localhost:11434）
+
+依赖: pip install requests numpy
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import struct
+import sys
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import requests
+
+# ── 配置 ──────────────────────────────────────────────────────────────
+
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+EMBED_MODEL = os.environ.get("MEM_EMBED_MODEL", "bge-m3")
+DB_PATH = os.environ.get("MEM_EMBED_DB", str(Path.home() / ".hermes/memory/mem_embed.db"))
+EMBED_URL = f"{OLLAMA_HOST}/api/embed"
+
+# ── 数据库 ────────────────────────────────────────────────────────────
+
+def _get_db() -> sqlite3.Connection:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memories (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            content     TEXT    NOT NULL,
+            embedding   BLOB,
+            created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_memories_created
+        ON memories(created_at DESC)
+    """)
+    return conn
+
+# ── Embedding ─────────────────────────────────────────────────────────
+
+def embed_text(text: str) -> np.ndarray:
+    """调用 ollama embedding API，返回 numpy 向量。"""
+    resp = requests.post(
+        EMBED_URL,
+        json={"model": EMBED_MODEL, "input": text},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    embedding = data.get("embeddings", [None])[0]
+    if embedding is None:
+        print(f"❌ ollama 返回空 embedding", file=sys.stderr)
+        sys.exit(1)
+    return np.array(embedding, dtype=np.float32)
+
+def vector_to_blob(vec: np.ndarray) -> bytes:
+    """向量 → bytes"""
+    return vec.astype(np.float32).tobytes()
+
+def blob_to_vector(blob: bytes) -> np.ndarray:
+    """bytes → 向量"""
+    return np.frombuffer(blob, dtype=np.float32)
+
+# ── 余弦相似度 ────────────────────────────────────────────────────────
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """余弦相似度，返回 [-1, 1]"""
+    dot = float(np.dot(a, b))
+    norm_a = float(np.linalg.norm(a))
+    norm_b = float(np.linalg.norm(b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+# ── 命令实现 ──────────────────────────────────────────────────────────
+
+def cmd_add(text: str):
+    """存一条记忆"""
+    conn = _get_db()
+    print(f"⏳ 生成 embedding...", end=" ", flush=True)
+    vec = embed_text(text)
+    print("✓")
+    conn.execute(
+        "INSERT INTO memories (content, embedding) VALUES (?, ?)",
+        (text, vector_to_blob(vec)),
+    )
+    conn.commit()
+    mem_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    print(f"✅ 已保存记忆 #{mem_id}: {text[:60]}{'...' if len(text) > 60 else ''}")
+
+
+def cmd_search(query: str, top_k: int = 5, threshold: float = 0.0):
+    """语义搜索记忆"""
+    conn = _get_db()
+    rows = conn.execute(
+        "SELECT id, content, embedding, created_at FROM memories WHERE embedding IS NOT NULL"
+    ).fetchall()
+
+    if not rows:
+        print("📭 暂无已索引的记忆")
+        return
+
+    print(f"⏳ 生成查询 embedding...", end=" ", flush=True)
+    query_vec = embed_text(query)
+    print("✓")
+
+    # 计算相似度
+    scored = []
+    for row in rows:
+        vec = blob_to_vector(row["embedding"])
+        sim = cosine_similarity(query_vec, vec)
+        if sim >= threshold:
+            scored.append((sim, row))
+
+    # 按相似度降序排序
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    if not scored:
+        print(f"📭 未找到相似度 ≥ {threshold} 的记忆")
+        return
+
+    print(f"\n🔍 找到 {len(scored)} 条记忆（取前 {min(top_k, len(scored))}）:\n")
+    for i, (sim, row) in enumerate(scored[:top_k]):
+        pct = round(sim * 100)
+        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+        print(f"  #{row['id']:>3}  [{bar}] {pct:>2}%")
+        print(f"        {row['content'][:100]}")
+        print(f"        📅 {row['created_at']}")
+        print()
+
+
+def cmd_list(limit: int = 20):
+    """列出所有记忆"""
+    conn = _get_db()
+    rows = conn.execute(
+        "SELECT id, content, embedding IS NOT NULL AS has_vec, created_at "
+        "FROM memories ORDER BY id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+    if not rows:
+        print("📭 暂无记忆")
+        return
+
+    print(f"📋 最近 {len(rows)} 条记忆:\n")
+    for row in rows:
+        icon = "🧠" if row["has_vec"] else "📄"
+        print(f"  {icon} #{row['id']:>3}  {row['content'][:80]}{'...' if len(row['content']) > 80 else ''}")
+        print(f"       📅 {row['created_at']}")
+        print()
+
+
+def cmd_del(mem_id: int):
+    """删除记忆"""
+    conn = _get_db()
+    cur = conn.execute("DELETE FROM memories WHERE id = ?", (mem_id,))
+    conn.commit()
+    if cur.rowcount > 0:
+        print(f"🗑️ 已删除记忆 #{mem_id}")
+    else:
+        print(f"❌ 未找到记忆 #{mem_id}")
+
+
+def cmd_reindex():
+    """为所有无 embedding 的记忆生成向量"""
+    conn = _get_db()
+    rows = conn.execute(
+        "SELECT id, content FROM memories WHERE embedding IS NULL"
+    ).fetchall()
+
+    if not rows:
+        print("✅ 所有记忆已有 embedding，无需重索引")
+        return
+
+    print(f"🔄 正在为 {len(rows)} 条记忆生成 embedding...")
+    for i, row in enumerate(rows, 1):
+        print(f"  [{i}/{len(rows)}] #{row['id']}: ", end="", flush=True)
+        try:
+            vec = embed_text(row["content"])
+            conn.execute(
+                "UPDATE memories SET embedding = ? WHERE id = ?",
+                (vector_to_blob(vec), row["id"]),
+            )
+            conn.commit()
+            print("✓")
+        except Exception as e:
+            print(f"❌ {e}")
+
+    print(f"\n✅ 完成！")
+
+# ── 主入口 ────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="mem-embed — Ollama Embedding 驱动的记忆管理工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="存一条记忆")
+    p_add.add_argument("text", help="要保存的记忆内容")
+
+    p_search = sub.add_parser("search", help="语义搜索记忆")
+    p_search.add_argument("query", help="搜索关键词")
+    p_search.add_argument("--top-k", type=int, default=5, help="返回条数")
+    p_search.add_argument("--threshold", type=float, default=0.0, help="最低相似度阈值")
+
+    p_list = sub.add_parser("list", help="列出所有记忆")
+    p_list.add_argument("--limit", type=int, default=20, help="条数限制")
+
+    p_del = sub.add_parser("del", help="删除记忆")
+    p_del.add_argument("id", type=int, help="记忆 ID")
+
+    p_reindex = sub.add_parser("reindex", help="对所有记忆重新生成 embedding")
+
+    args = parser.parse_args()
+
+    # 检查 ollama 是否在线
+    try:
+        requests.get(f"{OLLAMA_HOST}/api/tags", timeout=3)
+    except requests.ConnectionError:
+        print(f"❌ 无法连接 ollama（{OLLAMA_HOST}），请确保 ollama 正在运行", file=sys.stderr)
+        sys.exit(1)
+
+    dispatch = {
+        "add": lambda: cmd_add(args.text),
+        "search": lambda: cmd_search(args.query, args.top_k, args.threshold),
+        "list": lambda: cmd_list(args.limit),
+        "del": lambda: cmd_del(args.id),
+        "reindex": cmd_reindex,
+    }
+    dispatch[args.command]()
+
+if __name__ == "__main__":
+    main()
